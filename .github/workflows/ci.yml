@@ -5,6 +5,9 @@ on:
   push:
     branches: [master]
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -20,3 +23,158 @@ jobs:
         env:
           JWT_SECRET: test-secret-with-at-least-thirty-two-characters
         run: ./mvnw --batch-mode verify
+
+  image:
+    if: github.event_name == 'pull_request'
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: oficinatrack
+          tags: type=raw,value=pr-${{ github.event.pull_request.number }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  publish-ecr:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && vars.AWS_ECR_PUBLISH_ENABLED == 'true'
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_ECR_PUBLISH_ROLE_ARN: ${{ vars.AWS_ECR_PUBLISH_ROLE_ARN }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate ECR publishing configuration
+        shell: bash
+        run: |
+          : "${AWS_ECR_PUBLISH_ROLE_ARN:?Set AWS_ECR_PUBLISH_ROLE_ARN as a repository variable.}"
+          : "${AWS_REGION:?Set AWS_REGION as a repository variable.}"
+          : "${AWS_ECR_REPOSITORY:?Set AWS_ECR_REPOSITORY as a repository variable.}"
+      - name: Configure AWS credentials with OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ECR_PUBLISH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Login no Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ${{ vars.AWS_ECR_REPOSITORY }}
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  deploy-aws:
+    if: >-
+      always() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/master' &&
+      vars.AWS_DEPLOY_ENABLED == 'true' &&
+      needs.publish-ecr.result == 'success'
+    needs: [publish-ecr]
+    runs-on: ubuntu-latest
+    environment: aws-deploy
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 20
+    env:
+      AWS_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+      AWS_K8S_PATH: ${{ vars.AWS_K8S_PATH }}
+      AWS_K8S_NAMESPACE: ${{ vars.AWS_K8S_NAMESPACE }}
+      AWS_DB_STATEFULSET: ${{ vars.AWS_DB_STATEFULSET }}
+      AWS_APP_DEPLOYMENT: ${{ vars.AWS_APP_DEPLOYMENT }}
+      AWS_APP_CONTAINER: ${{ vars.AWS_APP_CONTAINER }}
+      KUBECTL_VERSION: ${{ vars.KUBECTL_VERSION }}
+      IMAGE_NAME: ${{ vars.AWS_ECR_REPOSITORY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate deployment configuration
+        shell: bash
+        run: |
+          : "${AWS_ROLE_ARN:?Set AWS_DEPLOY_ROLE_ARN in the aws-deploy Environment.}"
+          : "${AWS_REGION:?Set AWS_REGION in the aws-deploy Environment.}"
+          : "${EKS_CLUSTER_NAME:?Set EKS_CLUSTER_NAME in the aws-deploy Environment.}"
+          : "${AWS_K8S_PATH:?Set AWS_K8S_PATH in the aws-deploy Environment.}"
+          : "${AWS_K8S_NAMESPACE:?Set AWS_K8S_NAMESPACE in the aws-deploy Environment.}"
+          : "${AWS_APP_DEPLOYMENT:?Set AWS_APP_DEPLOYMENT in the aws-deploy Environment.}"
+          : "${AWS_APP_CONTAINER:?Set AWS_APP_CONTAINER in the aws-deploy Environment.}"
+          : "${KUBECTL_VERSION:?Set KUBECTL_VERSION in the aws-deploy Environment.}"
+          kustomization_path="$(realpath -m -- "$AWS_K8S_PATH")"
+          local_k8s_path="$(realpath -m -- k8s)"
+          case "$kustomization_path" in
+            "$GITHUB_WORKSPACE"/*) ;;
+            *)
+              echo "::error::AWS_K8S_PATH must resolve to a directory inside the repository."
+              exit 1
+              ;;
+          esac
+          if [[ "$kustomization_path" == "$local_k8s_path" ]]; then
+            echo "::error::AWS_K8S_PATH must not point to the Kind-only k8s/ base."
+            exit 1
+          fi
+          if [[ ! -f "$kustomization_path/kustomization.yaml" && ! -f "$kustomization_path/Kustomization" ]]; then
+            echo "::error::AWS_K8S_PATH must point to a directory containing a Kustomize file."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials with OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Configure kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: ${{ vars.KUBECTL_VERSION }}
+
+      - name: Connect to EKS
+        shell: bash
+        run: |
+          aws eks update-kubeconfig \
+            --region "$AWS_REGION" \
+            --name "$EKS_CLUSTER_NAME"
+          kubectl cluster-info
+
+      - name: Apply AWS manifests and deploy the published image
+        shell: bash
+        run: |
+          kubectl apply -k "$AWS_K8S_PATH"
+          if [[ -n "$AWS_DB_STATEFULSET" ]]; then
+            kubectl -n "$AWS_K8S_NAMESPACE" rollout status \
+              "statefulset/$AWS_DB_STATEFULSET" \
+              --timeout=10m
+          fi
+          image_tag="sha-${GITHUB_SHA:0:7}"
+          kubectl -n "$AWS_K8S_NAMESPACE" set image \
+            "deployment/$AWS_APP_DEPLOYMENT" \
+            "$AWS_APP_CONTAINER=$IMAGE_NAME:$image_tag"
+          kubectl -n "$AWS_K8S_NAMESPACE" rollout status \
+            "deployment/$AWS_APP_DEPLOYMENT" \
+            --timeout=10m

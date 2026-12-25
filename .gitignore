@@ -34,6 +34,14 @@ build/
 # Local environment files containing secrets
 .env
 .env.local
+k8s/secrets.env
+k8s/aws/secrets.env
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+terraform.tfvars
+*.auto.tfvars
 
 ### macOS ###
 .DS_Store
